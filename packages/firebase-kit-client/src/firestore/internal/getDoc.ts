@@ -42,8 +42,8 @@ export const createGetDoc = (dependencies: FirestoreUtilsDependencies) => {
     }
 
     return {
-      id: options.id,
       ...data,
+      id: options.id,
     } as T
   }
 

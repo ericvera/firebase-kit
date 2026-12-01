@@ -2,7 +2,7 @@ import type { DocumentData, Query } from 'firebase-admin/firestore'
 import type { TransactionReader } from './internal/TransactionReader.js'
 
 /**
- * Returns every document the query matches as `{ id, ...data }`, or `[]` when
+ * Returns every document the query matches as `{ ...data, id }`, or `[]` when
  * it matches none. Reads through `reader` when one is given, so the read joins
  * that transaction.
  */
@@ -15,5 +15,5 @@ export const getDocumentsFromQuery = async <
 ): Promise<T[]> => {
   const snapshot = reader ? await reader.get(query) : await query.get()
 
-  return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }) as T)
+  return snapshot.docs.map((doc) => ({ ...doc.data(), id: doc.id }) as T)
 }

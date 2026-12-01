@@ -37,7 +37,7 @@ export const checkDocumentExists = async <
   }
 
   return {
-    id: ref.id,
     ...data,
+    id: ref.id,
   } as T
 }

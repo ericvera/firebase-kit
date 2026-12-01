@@ -27,7 +27,7 @@ const createOptions = (
 ): ReadThroughCacheOptions<string> => ({
   isOnline: true,
   openStore: async () => {
-    // A store of its own per open, so a case can tell which attempt's token a
+    // A store of its own per open, so a case can tell which open's token a
     // closure was handed rather than comparing two interchangeable ones.
     const storeToken = await createStore({
       name: `read-through-${String(caseCount)}-${String(calls.opened.length + 1)}`,
@@ -71,6 +71,35 @@ const createCalls = (): CacheCall => ({
   opened: [],
   tokens: [],
 })
+
+const createResetError = () => new GetSetDelResetError('store reset', 'entries')
+
+/** A `readCache` that resets on the first call and then resolves to `value`. */
+const resetFirstRead = (
+  calls: CacheCall,
+  value: Awaited<ReturnType<ReadThroughCacheOptions<string>['readCache']>>,
+): ReadThroughCacheOptions<string>['readCache'] => {
+  return (storeToken) => {
+    calls.reads += 1
+    calls.tokens.push(storeToken)
+
+    return calls.reads === 1
+      ? Promise.reject(createResetError())
+      : Promise.resolve(value)
+  }
+}
+
+/** A `readCache` that resets on every call. */
+const resetEveryRead = (
+  calls: CacheCall,
+): ReadThroughCacheOptions<string>['readCache'] => {
+  return (storeToken) => {
+    calls.reads += 1
+    calls.tokens.push(storeToken)
+
+    return Promise.reject(createResetError())
+  }
+}
 
 beforeEach(() => {
   caseCount += 1
@@ -208,7 +237,7 @@ it('propagates a fatal fetch error even with a cache present', async () => {
   )
 })
 
-it('hands every cache closure the token from the attempt that called it', async () => {
+it('hands every cache closure the token from the open that preceded it', async () => {
   const calls = createCalls()
 
   await readThroughCache(
@@ -222,7 +251,7 @@ it('hands every cache closure the token from the attempt that called it', async 
     }),
   )
 
-  // Verify that a clean attempt opens the store once and that the read and the
+  // Verify that a clean call opens the store once and that the read and the
   // write both work through that one token rather than opening their own
   expect(calls.opened).toHaveLength(1)
   expect(calls.tokens).toHaveLength(2)
@@ -230,111 +259,338 @@ it('hands every cache closure the token from the attempt that called it', async 
   expect(calls.tokens[1]).toBe(calls.opened[0])
 })
 
-it('retries the whole read after a store reset', async () => {
+it('serves a fresh cache from a reopened store after a reset while reading', async () => {
   vi.useFakeTimers()
 
   const calls = createCalls()
-  let thrown = false
 
-  const pending = readThroughCache(
+  const result = await readThroughCache(
     createOptions(calls, {
-      readCache: (storeToken) => {
+      readCache: resetFirstRead(calls, { value: 'cached', fresh: true }),
+    }),
+  )
+
+  // Verify that the reset cost one immediate reopen and no network, and that
+  // the second read used the new token, because the first one stays dead
+  expect(result).toEqual('cached')
+  expect(calls.fetches).toEqual(0)
+  expect(calls.reads).toEqual(2)
+  expect(calls.opened).toHaveLength(2)
+  expect(calls.tokens).toHaveLength(2)
+  expect(calls.tokens[0]).toBe(calls.opened[0])
+  expect(calls.tokens[1]).toBe(calls.opened[1])
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
+it.each([
+  ['stale', { value: 'cached', fresh: false }],
+  ['absent', undefined],
+])(
+  'writes through the reopened store when its value is %s',
+  async (_, value) => {
+    vi.useFakeTimers()
+
+    const calls = createCalls()
+
+    const result = await readThroughCache(
+      createOptions(calls, { readCache: resetFirstRead(calls, value) }),
+    )
+
+    // Verify that the rest of the call uses the second token, so the fetched
+    // value is actually saved
+    expect(result).toEqual('fresh')
+    expect(calls.fetches).toEqual(1)
+    expect(calls.written).toEqual(['fresh'])
+    expect(calls.opened).toHaveLength(2)
+    expect(calls.tokens).toHaveLength(3)
+    expect(calls.tokens[2]).toBe(calls.opened[1])
+    expect(vi.getTimerCount()).toEqual(0)
+  },
+)
+
+it('propagates a reset raised by the freshness check after one read', async () => {
+  const calls = createCalls()
+  const resetError = createResetError()
+
+  const failing = readThroughCache(
+    createOptions(calls, {
+      readCache: () => {
         calls.reads += 1
-        calls.tokens.push(storeToken)
 
-        if (!thrown) {
-          thrown = true
-
-          return Promise.reject(
-            new GetSetDelResetError('store reset', 'entries'),
-          )
-        }
-
-        return Promise.resolve({ value: 'cached', fresh: true })
+        return Promise.resolve({
+          value: 'cached',
+          fresh: () => {
+            throw resetError
+          },
+        })
       },
     }),
   )
 
-  await vi.advanceTimersByTimeAsync(1000)
-
-  // Verify: a store reset re-runs the read from the top after backing off, and
-  // the second attempt's result is what the caller gets
-  await expect(pending).resolves.toEqual('cached')
-  expect(calls.reads).toEqual(2)
-
-  // Verify that the retry opened the store again and read through that new
-  // token, because the one the reset invalidated would fail the same way
-  // forever
-  expect(calls.opened).toHaveLength(2)
-  expect(calls.tokens[0]).toBe(calls.opened[0])
-  expect(calls.tokens[1]).toBe(calls.opened[1])
+  // Verify that the caller's own reset is not taken for a reset of this cache
+  await expect(failing).rejects.toBe(resetError)
+  expect(calls.reads).toEqual(1)
+  expect(calls.fetches).toEqual(0)
 })
 
-it('retries when opening the store is what raises the reset', async () => {
+it('serves a cache its freshness check calls fresh', async () => {
+  const calls = createCalls()
+
+  const result = await readThroughCache(
+    createOptions(calls, {
+      readCache: () => Promise.resolve({ value: 'cached', fresh: () => true }),
+    }),
+  )
+
+  expect(result).toEqual('cached')
+  expect(calls.fetches).toEqual(0)
+})
+
+it('refreshes a cache its freshness check calls stale', async () => {
+  const calls = createCalls()
+
+  const result = await readThroughCache(
+    createOptions(calls, {
+      readCache: () => Promise.resolve({ value: 'cached', fresh: () => false }),
+    }),
+  )
+
+  expect(result).toEqual('fresh')
+  expect(calls.fetches).toEqual(1)
+})
+
+it('drops through the reopened store when the entity is gone', async () => {
+  vi.useFakeTimers()
+
+  const calls = createCalls()
+
+  const result = await readThroughCache(
+    createOptions(calls, {
+      readCache: resetFirstRead(calls, { value: 'cached', fresh: false }),
+      fetch: () => Promise.resolve(undefined),
+    }),
+  )
+
+  // Verify that the drop uses the second token, because a drop on the dead one
+  // would be ignored and leave the entry behind
+  expect(result).toBeUndefined()
+  expect(calls.dropped).toEqual(['cached'])
+  expect(calls.opened).toHaveLength(2)
+  expect(calls.tokens).toHaveLength(3)
+  expect(calls.tokens[2]).toBe(calls.opened[1])
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
+it('treats a third reset while reading as a miss', async () => {
+  vi.useFakeTimers()
+
+  const calls = createCalls()
+
+  const result = await readThroughCache(
+    createOptions(calls, { readCache: resetEveryRead(calls) }),
+  )
+
+  // Verify that a store that keeps resetting is bounded at two reopens and then
+  // costs a single fetch rather than failing the read
+  expect(result).toEqual('fresh')
+  expect(calls.opened).toHaveLength(3)
+  expect(calls.reads).toEqual(3)
+  expect(calls.fetches).toEqual(1)
+  expect(vi.getTimerCount()).toEqual(0)
+
+  // Verify that the write still went through the third token
+  expect(calls.tokens).toHaveLength(4)
+  expect(calls.tokens[3]).toBe(calls.opened[2])
+})
+
+it('throws ConnectivityError when offline and every read resets', async () => {
+  vi.useFakeTimers()
+
+  const calls = createCalls()
+
+  const failing = readThroughCache(
+    createOptions(calls, { isOnline: false, readCache: resetEveryRead(calls) }),
+  )
+
+  // Verify that a miss caused by resets looks like any other miss offline
+  await expect(failing).rejects.toThrowErrorMatchingInlineSnapshot(
+    `[ConnectivityError: Connectivity issue: offline]`,
+  )
+  expect(calls.fetches).toEqual(0)
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
+it.each([
+  ['a value', 'fresh'],
+  ['nothing', undefined],
+])(
+  'fetches without a cache when opening the store resets and the backend has %s',
+  async (_, fetched) => {
+    vi.useFakeTimers()
+
+    const calls = createCalls()
+    let opens = 0
+
+    const result = await readThroughCache(
+      createOptions(calls, {
+        openStore: () => {
+          opens += 1
+
+          return Promise.reject(createResetError())
+        },
+        fetch: () => {
+          calls.fetches += 1
+
+          return Promise.resolve(fetched)
+        },
+      }),
+    )
+
+    // Verify that a failed open is not itself reopened, and that with no token
+    // no cache closure runs at all
+    expect(result).toEqual(fetched)
+    expect(opens).toEqual(1)
+    expect(calls.fetches).toEqual(1)
+    expect(calls.tokens).toEqual([])
+    expect(vi.getTimerCount()).toEqual(0)
+  },
+)
+
+it('fetches without a cache when the reopen after a read reset resets', async () => {
   vi.useFakeTimers()
 
   const calls = createCalls()
   const base = createOptions(calls)
-  let thrown = false
+  let opens = 0
 
-  const pending = readThroughCache(
+  const result = await readThroughCache(
     createOptions(calls, {
       openStore: () => {
-        if (!thrown) {
-          thrown = true
+        opens += 1
 
-          return Promise.reject(
-            new GetSetDelResetError('store reset', 'inventory'),
-          )
-        }
-
-        return base.openStore()
+        return opens === 1
+          ? base.openStore()
+          : Promise.reject(createResetError())
       },
-      readCache: (storeToken) => {
-        calls.reads += 1
-        calls.tokens.push(storeToken)
-
-        return Promise.resolve({ value: 'cached', fresh: true })
-      },
+      readCache: resetEveryRead(calls),
     }),
   )
 
-  await vi.advanceTimersByTimeAsync(1000)
-
-  // Verify that a reset raised by the open itself is retried like any other,
-  // which is why the open sits inside the try rather than ahead of the loop
-  await expect(pending).resolves.toEqual('cached')
+  // Verify that the dead first token is not kept for the write once the reopen
+  // failed, so the only closure called is the one read
+  expect(result).toEqual('fresh')
+  expect(opens).toEqual(2)
   expect(calls.reads).toEqual(1)
-  expect(calls.opened).toHaveLength(1)
+  expect(calls.fetches).toEqual(1)
+  expect(calls.tokens).toHaveLength(1)
+  expect(calls.written).toEqual([])
+  expect(calls.dropped).toEqual([])
+  expect(vi.getTimerCount()).toEqual(0)
 })
 
-it('gives up after three store resets', async () => {
+it('returns the fetched value when writing it resets', async () => {
   vi.useFakeTimers()
 
   const calls = createCalls()
+  let writes = 0
 
-  const pending = readThroughCache(
+  const result = await readThroughCache(
     createOptions(calls, {
-      readCache: (storeToken) => {
-        calls.reads += 1
-        calls.tokens.push(storeToken)
+      writeCache: () => {
+        writes += 1
 
-        return Promise.reject(new GetSetDelResetError('store reset', 'entries'))
+        return Promise.reject(createResetError())
       },
     }),
   )
-  const assertion = expect(pending).rejects.toThrowErrorMatchingInlineSnapshot(
-    `[Error: Failed to read through cache after 3 attempts]`,
+
+  // Verify that the reset is ignored, with no reopen, rewrite or refetch
+  expect(result).toEqual('fresh')
+  expect(writes).toEqual(1)
+  expect(calls.fetches).toEqual(1)
+  expect(calls.opened).toHaveLength(1)
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
+it('reports the entity gone when dropping it resets', async () => {
+  vi.useFakeTimers()
+
+  const calls = createCalls()
+  let drops = 0
+
+  const result = await readThroughCache(
+    createOptions(calls, {
+      readCache: () => Promise.resolve({ value: 'cached', fresh: false }),
+      fetch: () => {
+        calls.fetches += 1
+
+        return Promise.resolve(undefined)
+      },
+      dropCache: () => {
+        drops += 1
+
+        return Promise.reject(createResetError())
+      },
+    }),
   )
 
-  await vi.advanceTimersByTimeAsync(1000 + 2000 + 4000)
-
-  // Verify: the loop is bounded — three attempts, then a plain error rather
-  // than an endless retry against a store that keeps resetting
-  await assertion
-  expect(calls.reads).toEqual(3)
-
-  // Verify that each of those attempts re-opened the store, so the give-up
-  // means the store really is unusable and not that a stale token was reused
-  expect(calls.opened).toHaveLength(3)
+  // Verify that the reset is ignored, with no reopen or refetch
+  expect(result).toBeUndefined()
+  expect(drops).toEqual(1)
+  expect(calls.fetches).toEqual(1)
+  expect(calls.opened).toHaveLength(1)
+  expect(vi.getTimerCount()).toEqual(0)
 })
+
+it.each([
+  ['with', { value: 'cached', fresh: false }],
+  ['without', undefined],
+])(
+  'propagates a reset raised by the fetch itself %s a cache',
+  async (_, cached) => {
+    vi.useFakeTimers()
+
+    const calls = createCalls()
+    const resetError = createResetError()
+
+    const failing = readThroughCache(
+      createOptions(calls, {
+        readCache: () => Promise.resolve(cached),
+        fetch: () => {
+          calls.fetches += 1
+
+          return Promise.reject(resetError)
+        },
+      }),
+    )
+
+    // Verify that a reset of some other store the caller uses is the caller's
+    // to handle, so it arrives unwrapped after a single run
+    await expect(failing).rejects.toBe(resetError)
+    expect(calls.fetches).toEqual(1)
+    expect(vi.getTimerCount()).toEqual(0)
+  },
+)
+
+it.each(['openStore', 'readCache', 'writeCache', 'dropCache'] as const)(
+  'propagates an error from %s that is not a reset',
+  async (operation) => {
+    const calls = createCalls()
+    const storeError = new Error('IndexedDB is unavailable')
+
+    const failing = readThroughCache(
+      createOptions(calls, {
+        readCache: () => Promise.resolve({ value: 'cached', fresh: false }),
+        // Only a fetch that finds nothing reaches the drop.
+        ...(operation === 'dropCache'
+          ? { fetch: () => Promise.resolve(undefined) }
+          : {}),
+        [operation]: () => Promise.reject(storeError),
+      }),
+    )
+
+    // Verify that only resets are absorbed, and any other store failure still
+    // reaches the caller as is
+    await expect(failing).rejects.toBe(storeError)
+  },
+)

@@ -1,8 +1,9 @@
 import type { DocumentData, DocumentReference } from 'firebase/firestore/lite'
-import { createStore, get, set } from 'getsetdel'
+import { createStore, get, GetSetDelResetError, set } from 'getsetdel'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { simulateStoreReset } from '../../__mocks__/getsetdel/index.js'
 import { createTestFirestoreDependencies } from '../../__test__/utils/createTestFirestoreDependencies.js'
+import { wipeStoreOnEveryOpen } from '../../__test__/utils/wipeStoreOnEveryOpen.js'
 import type { CachedDocument, FirestoreUtilsDependencies } from '../types.js'
 import { createGetDocWithCache } from './getDocWithCache.js'
 
@@ -63,6 +64,30 @@ const wipeStoreOnNextOpen = () => {
     const storeToken = await createStore(storeInfo)
 
     await simulateStoreReset(storeToken)
+
+    // A frozen clock would give the recreated store the same creation time,
+    // which brings the dead token back to life.
+    vi.setSystemTime(Date.now() + 1)
+
+    return storeToken
+  })
+}
+
+/**
+ * Arms the next store open to lose a race, handing back a token another tab
+ * invalidated by recreating the store and caching the document in it.
+ */
+const loseRaceOnNextOpen = () => {
+  vi.mocked(createStore).mockImplementationOnce(async (storeInfo) => {
+    const storeToken = await createStore(storeInfo)
+
+    await simulateStoreReset(storeToken)
+    vi.setSystemTime(Date.now() + 1)
+
+    await set(await createStore(storeInfo), 'space-1', {
+      data: { name: 'cached space' },
+      meta: { cachedAt: 1 },
+    })
 
     return storeToken
   })
@@ -285,27 +310,20 @@ it('recovers when the store is wiped before the first cache read', async () => {
 
   const getDocWithCache = createGetDocWithCache(createDependencies())
 
-  const pending = getDocWithCache(baseOptions())
-  const assertion = expect(pending).resolves.toEqual({
-    id: 'space-1',
-    name: 'A space',
-  })
+  const result = await getDocWithCache(baseOptions())
 
-  // The whole backoff schedule, so a read that never recovers reports the
-  // give-up error rather than parking on a timer until the case times out.
-  await vi.advanceTimersByTimeAsync(1000 + 2000 + 4000)
-
-  // Verify that a wipe landing before the first cache read costs one attempt
-  // instead of the whole read
-  await assertion
+  // Verify that a wipe landing before the first cache read is recovered from
+  // at once
+  expect(result).toEqual({ id: 'space-1', name: 'A space' })
+  expect(vi.getTimerCount()).toEqual(0)
 
   const cached = await get<CachedDocument<DocumentData>>(
     await openStore(),
     'space-1',
   )
 
-  // Verify that the retry wrote through a store the wipe left behind, so the
-  // document is there for the next read
+  // Verify that the write went through the reopened store, so the document is
+  // there for the next read
   expect(cached?.data).toEqual({ name: 'A space' })
 })
 
@@ -313,50 +331,106 @@ it('recovers when the store is wiped between the cache read and the write', asyn
   vi.useFakeTimers()
   state.remote = { name: 'A space' }
 
-  let wiped = false
+  let fetches = 0
 
   const getDocWithCache = createGetDocWithCache(createDependencies())
 
-  const pending = getDocWithCache({
+  const result = await getDocWithCache({
     ...baseOptions(),
     getRef: async () => {
-      // getRef runs inside the fetch, after the cache read and before the
-      // write, so wiping here lands the reset between the two. Only the first
-      // call wipes, otherwise the retry would be wiped as well.
-      if (!wiped) {
-        wiped = true
+      fetches += 1
 
-        await simulateStoreReset(await openStore())
-      }
+      // getRef runs inside the fetch, after the cache read and before the
+      // write, so wiping here lands the reset between the two.
+      await simulateStoreReset(await openStore())
 
       return {} as DocumentReference
     },
   })
 
-  const assertion = expect(pending).resolves.toEqual({
-    id: 'space-1',
-    name: 'A space',
+  // Verify that the document comes back from the one fetch that was made
+  expect(result).toEqual({ id: 'space-1', name: 'A space' })
+  expect(fetches).toEqual(1)
+  expect(vi.getTimerCount()).toEqual(0)
+
+  const readCached = async () =>
+    get<CachedDocument<DocumentData>>(await openStore(), 'space-1')
+
+  // Verify that the write the wipe invalidated was not repeated
+  expect(await readCached()).toBeUndefined()
+
+  await getDocWithCache(baseOptions())
+
+  // Verify that the next call fetches and caches as usual
+  expect((await readCached())?.data).toEqual({ name: 'A space' })
+})
+
+it('fetches once when the store is wiped on every open', async () => {
+  vi.useFakeTimers()
+  state.remote = { name: 'A space' }
+  wipeStoreOnEveryOpen()
+
+  let fetches = 0
+
+  const getDocWithCache = createGetDocWithCache(createDependencies())
+
+  const result = await getDocWithCache({
+    ...baseOptions(),
+    getRef: () => {
+      fetches += 1
+
+      return getRef()
+    },
   })
 
-  await vi.advanceTimersByTimeAsync(1000 + 2000 + 4000)
-
-  // Verify that a wipe arriving mid-attempt is survivable wherever it lands,
-  // not just before the read
-  await assertion
-
-  const cached = await get<CachedDocument<DocumentData>>(
-    await openStore(),
-    'space-1',
-  )
-
-  expect(cached?.data).toEqual({ name: 'A space' })
+  // Verify that a store that can never be used costs nothing but the cache
+  expect(result).toEqual({ id: 'space-1', name: 'A space' })
+  expect(fetches).toEqual(1)
+  expect(vi.getTimerCount()).toEqual(0)
 })
+
+it.each([
+  ['online', true],
+  ['offline', false],
+])(
+  'serves the document another tab cached after winning the open while %s',
+  async (_, onLine) => {
+    vi.useFakeTimers()
+    vi.stubGlobal('navigator', { onLine })
+    state.remote = { name: 'remote space' }
+    loseRaceOnNextOpen()
+
+    let fetches = 0
+
+    const getDocWithCache = createGetDocWithCache(createDependencies())
+
+    const result = await getDocWithCache({
+      ...baseOptions(),
+      shouldRefresh: () => false,
+      getRef: () => {
+        fetches += 1
+
+        return getRef()
+      },
+    })
+
+    // Verify that losing the open race is not mistaken for an empty cache,
+    // which offline would fail the read outright
+    expect(result).toEqual({ id: 'space-1', name: 'cached space' })
+    expect(fetches).toEqual(0)
+    expect(vi.getTimerCount()).toEqual(0)
+  },
+)
 
 it('recovers three concurrent reads issued after a wipe', async () => {
   vi.useFakeTimers()
   state.remote = { name: 'A space' }
 
   await simulateStoreReset(await openStore())
+
+  // Vitest hands the real module to all but the first of concurrent dynamic
+  // imports of one that has not loaded yet, so the mock is loaded up front.
+  await import('firebase/firestore/lite')
 
   // getsetdel samples Date.now() only after awaiting its inventory read, so
   // three concurrent opens sample it in turn. Distinct values make them race
@@ -370,30 +444,169 @@ it('recovers three concurrent reads issued after a wipe', async () => {
     return creation
   })
 
+  let fetches = 0
+
   const getDocWithCache = createGetDocWithCache(createDependencies())
 
-  // Calling the cache fresh keeps the two losers off the network on their
-  // retry, because by then the winner has already cached the document. Two
-  // fetches in one tick would hit the real Firestore module, which vitest
-  // hands to all but the first of concurrent dynamic imports.
-  const options = { ...baseOptions(), shouldRefresh: () => false }
+  // The losers reopen at once, before the winner has cached anything, so they
+  // have nothing to serve and join the request the winner is making.
+  const options = {
+    ...baseOptions(),
+    shouldRefresh: () => false,
+    getRef: () => {
+      fetches += 1
 
-  const reads = Promise.all([
+      return getRef()
+    },
+  }
+
+  const results = await Promise.all([
     getDocWithCache(options),
     getDocWithCache(options),
     getDocWithCache(options),
   ])
 
   const expected = { id: 'space-1', name: 'A space' }
-  const assertion = expect(reads).resolves.toEqual([
-    expected,
-    expected,
-    expected,
-  ])
-
-  await vi.advanceTimersByTimeAsync(1000 + 2000 + 4000)
 
   // Verify that a fan-out onto a wiped store converges on the store the
-  // winning open created, rather than failing every read that lost the race
-  await assertion
+  // winning open created, at one fetch between them
+  expect(results).toEqual([expected, expected, expected])
+  expect(fetches).toEqual(1)
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
+it.each([
+  ['online', true],
+  ['offline', false],
+])('propagates a reset raised by shouldRefresh while %s', async (_, onLine) => {
+  vi.stubGlobal('navigator', { onLine })
+  await set(await openStore(), 'space-1', {
+    data: { name: 'cached space' },
+    meta: { cachedAt: 1 },
+  })
+
+  const resetError = new GetSetDelResetError('other store', 'store reset')
+  let runs = 0
+
+  const getDocWithCache = createGetDocWithCache(createDependencies())
+
+  const failing = getDocWithCache({
+    ...baseOptions(),
+    shouldRefresh: () => {
+      runs += 1
+
+      throw resetError
+    },
+  })
+
+  // Verify that a reset of some other store the caller uses arrives as is,
+  // after a single run, and does not discard the saved document
+  await expect(failing).rejects.toBe(resetError)
+  expect(runs).toEqual(1)
+})
+
+it.each([
+  ['cached', false],
+  ['fetched', true],
+])(
+  'keeps the Firestore id over an id field of a %s document',
+  async (_, refresh) => {
+    state.remote = { id: 'x' }
+    await set(await openStore(), 'space-1', {
+      data: { id: 'x' },
+      meta: { cachedAt: 1 },
+    })
+
+    const getDocWithCache = createGetDocWithCache(createDependencies())
+
+    const result = await getDocWithCache({
+      ...baseOptions(),
+      shouldRefresh: () => refresh,
+    })
+
+    expect(result).toEqual({ id: 'space-1' })
+  },
+)
+
+it('makes its own request when the one it joined fails', async () => {
+  vi.useFakeTimers()
+  state.remote = { name: 'A space' }
+  await import('firebase/firestore/lite')
+
+  const getDocWithCache = createGetDocWithCache(createDependencies())
+  const refError = new Error('no ref')
+  let rejectRef: ((error: Error) => void) | undefined
+  let fetches = 0
+
+  const loser = {
+    ...baseOptions(),
+    getRef: () => {
+      fetches += 1
+
+      return getRef()
+    },
+  }
+
+  wipeStoreOnNextOpen()
+
+  const losing = getDocWithCache(loser)
+  const winning = getDocWithCache({
+    ...baseOptions(),
+    getRef: () =>
+      new Promise<DocumentReference>((_, reject) => {
+        rejectRef = reject
+      }),
+  })
+  const winningFailure = expect(winning).rejects.toBe(refError)
+
+  await vi.waitFor(() => {
+    expect(rejectRef).toBeDefined()
+  })
+  rejectRef?.(refError)
+
+  // Verify that the failure reaches only the read that made the request
+  await winningFailure
+  expect(await losing).toEqual({ id: 'space-1', name: 'A space' })
+  expect(fetches).toEqual(1)
+})
+
+it('does not join a request made before its own call started', async () => {
+  vi.useFakeTimers()
+  state.remote = { name: 'A space' }
+  await import('firebase/firestore/lite')
+
+  const getDocWithCache = createGetDocWithCache(createDependencies())
+  let resolveRef: ((ref: DocumentReference) => void) | undefined
+  let fetches = 0
+
+  const earlier = getDocWithCache({
+    ...baseOptions(),
+    getRef: () =>
+      new Promise<DocumentReference>((resolve) => {
+        resolveRef = resolve
+      }),
+  })
+
+  await vi.waitFor(() => {
+    expect(resolveRef).toBeDefined()
+  })
+
+  wipeStoreOnNextOpen()
+
+  const later = await getDocWithCache({
+    ...baseOptions(),
+    getRef: () => {
+      fetches += 1
+
+      return getRef()
+    },
+  })
+
+  // Verify that a read does not get an answer older than its own call, even
+  // after a reset
+  expect(later).toEqual({ id: 'space-1', name: 'A space' })
+  expect(fetches).toEqual(1)
+
+  resolveRef?.({} as DocumentReference)
+  await earlier
 })

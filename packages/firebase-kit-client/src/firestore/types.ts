@@ -132,7 +132,8 @@ export interface GetDocsWithCacheOptions<
 
   /**
    * Function that returns true if the cache should be refreshed.
-   * @param cachedAt - When we last cached data (milliseconds since epoch)
+   * @param cachedAt - When a query last brought the cache up to date
+   * (milliseconds since epoch)
    * @returns true if the cache should be refreshed
    */
   shouldRefresh?: (cachedAt: number | undefined) => boolean

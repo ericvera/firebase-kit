@@ -66,3 +66,11 @@ it('returns an empty list when the query matches nothing', async () => {
   // a guard
   expect(await getDocs({ getQuery })).toMatchInlineSnapshot(`[]`)
 })
+
+it('keeps the Firestore id over an id field in the data', async () => {
+  state.docs = [{ id: 'entry-1', data: { id: 'x' } }]
+
+  const getDocs = createGetDocs(createDependencies())
+
+  expect(await getDocs({ getQuery })).toEqual([{ id: 'entry-1' }])
+})

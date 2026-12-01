@@ -7,7 +7,7 @@ import type { TransactionReader } from './internal/TransactionReader.js'
 
 /**
  * Reads many documents in one batch and returns one entry per ref, in the same
- * order: the `{ id, ...data }` entity, or `undefined` when that document does
+ * order: the `{ ...data, id }` entity, or `undefined` when that document does
  * not exist. Reads through `reader` when one is given, so the read joins that
  * transaction.
  */
@@ -33,6 +33,6 @@ export const getDocuments = async <
   return snapshots.map((snapshot) => {
     const data = snapshot.data()
 
-    return data ? ({ id: snapshot.id, ...data } as T) : undefined
+    return data ? ({ ...data, id: snapshot.id } as T) : undefined
   })
 }

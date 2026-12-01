@@ -57,3 +57,11 @@ it('returns undefined when the document does not exist', async () => {
   // Verify: a missing document is absence, not an object holding only an id
   expect(result).toBeUndefined()
 })
+
+it('keeps the Firestore id over an id field in the data', async () => {
+  state.document = { id: 'x' }
+
+  const getDoc = createGetDoc(createDependencies())
+
+  expect(await getDoc({ id: 'space-1', getRef })).toEqual({ id: 'space-1' })
+})

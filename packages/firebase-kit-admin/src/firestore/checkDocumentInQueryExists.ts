@@ -65,7 +65,7 @@ export const checkDocumentInQueryExists = async <
   }
 
   return {
-    id: doc.id,
     ...data,
+    id: doc.id,
   } as T
 }

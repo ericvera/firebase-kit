@@ -60,3 +60,13 @@ it('reports no cursor when the page is empty', async () => {
   expect(result.documents).toMatchInlineSnapshot(`[]`)
   expect(result.lastDocumentSnapshot).toBeUndefined()
 })
+
+it('keeps the Firestore id over an id field in the data', async () => {
+  state.docs = [{ id: 'entry-1', data: { id: 'x' } }]
+
+  const getDocsWithCursor = createGetDocsWithCursor(createDependencies())
+
+  const result = await getDocsWithCursor({ getQuery })
+
+  expect(result.documents).toEqual([{ id: 'entry-1' }])
+})

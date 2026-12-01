@@ -10,8 +10,6 @@ export const {
   clear,
   clearEntriesFault,
   del,
-  delMany,
-  entries,
   failEntriesWith,
   get,
   getMany,
@@ -22,13 +20,15 @@ export const {
   queryInventory,
   resetGetSetDelMock,
   set,
-  setMany,
   setMeta,
   simulateStoreReset,
   stubStore,
 } = mock
 
-// A spy rather than a plain re-export, so a test can wrap a single open of the
-// store, for instance to wipe it the moment it is opened. `mockReset` restores
-// this implementation after each case.
+// Spies rather than plain re-exports, so a test can wrap a single call, for
+// instance to wipe the store the moment it is opened. `mockReset` restores
+// these implementations after each case.
 export const createStore = vi.fn(mock.createStore)
+export const delMany = vi.fn(mock.delMany)
+export const entries = vi.fn(mock.entries)
+export const setMany = vi.fn(mock.setMany)

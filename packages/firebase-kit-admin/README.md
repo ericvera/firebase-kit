@@ -292,7 +292,7 @@ put secrets in it. `runBatch` covers pure writes with no read step.
 `getDocumentsFromQuery` returns every document a query matches, and
 `getDocuments` reads a list of refs in one batch and returns one entry per ref,
 in order, with `undefined` where a document does not exist. Both return each
-document as `{ id, ...data }` and take an optional `TransactionReader` as their
+document as `{ ...data, id }` and take an optional `TransactionReader` as their
 last argument.
 
 ```typescript

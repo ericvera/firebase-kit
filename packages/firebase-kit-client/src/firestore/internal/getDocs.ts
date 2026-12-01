@@ -34,8 +34,8 @@ export const createGetDocs = (dependencies: FirestoreUtilsDependencies) => {
     )
 
     return querySnapshot.docs.map((doc) => ({
-      id: doc.id,
       ...doc.data(),
+      id: doc.id,
     })) as T[]
   }
 
