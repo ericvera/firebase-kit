@@ -37,8 +37,33 @@ All paths are under /Users/eric/Code/firebase-kit/packages/firebase-kit-client/s
 14. FILES TOUCHED: RTC, GDsC, GDC (comment only under A), their three test files, optionally README.md. Conventions: tests below imports per CLAUDE.md `vi.mock` rule; checklist rules 6-7 (no colons, semicolons or em-dashes in comment prose).
 15. HARD TO UNDO: nothing in schema, migrations, money or repo-wide commands; cache writes are client IndexedDB only. Public API: `readThroughCache` is exposed on `FirestoreUtils` (firestore/createFirestoreUtils.ts:29,55); A and B keep the `ReadThroughCacheOptions` signature, so no BREAKING CHANGE footer is needed. If `openStore` is called more or fewer times, only its "once per attempt" doc contract (RTC:28) changes.
 
-## Open questions
+## Decisions
 
-1. A store reset while reading the cache: (a) reopen the store once, at once, and re-read, then treat a second reset as a miss; (b) go straight to fetch, as the Todoist task says. Write and drop resets are no-ops under both, so no partial cache can be written.
-2. A reset out of the caller-supplied `openStore` in `readThroughCache`: (a) treat as a miss, fetch and skip caching; (b) throw the original error.
-3. Raw IndexedDB errors (`DOMException`, such as a lost database connection): (a) out of scope, they still propagate raw; (b) also treat as a miss.
+The owner expects the library to recover from a store reset on its own, with no reset of its own store reaching the caller. Where this section differs from the quoted Todoist task, this section wins.
+
+- The retry loop, the backoff and the final bare error go away in both `readThroughCache` and `getDocsWithCache`. No reset handling waits on a timer, and no reset makes the fetch run more than once per call.
+- A reset while reading the cache reopens the store once, at once, and reads again on the new token, which the rest of the call uses. A second reset counts as a miss and the call goes on to fetch.
+- A reset while writing to or dropping from the cache is ignored and the result is returned. There is no reopen and rewrite, so `getDocsWithCache` never leaves a partial cache. A reset at the first `delMany` in `getDocsWithCache` keeps the documents already in memory, and the later `setMany` on the same token is ignored too. The next call refetches and caches.
+- A reset thrown by the caller-supplied `openStore` of `readThroughCache` counts as a miss. The call fetches and skips every cache write and drop. That includes the reopen after a read reset.
+- A reset raised by the caller's own fetch code (`fetch`, `getQuery`, `warmupQuery`, `shouldRemove`) reaches the caller unwrapped.
+- Offline after a miss is unchanged: `ConnectivityError` from `readThroughCache`, an empty list from `getDocsWithCache`.
+- Raw IndexedDB errors that are not `GetSetDelResetError` are out of scope and propagate unchanged. `subscribeWithCache` is out of scope.
+
+## Bug record
+
+- Repro: wipe the store on every open with `simulateStoreReset` and call `getDocWithCache` or `getDocsWithCache`. Both wait 7000ms under fake timers, fetch 0 times and reject with the bare error. Wipe it during every fetch and they fetch 3 times before rejecting.
+- Expected: each call fetches once, with no timer, and resolves with the fetched data.
+- Regression tests: `readThroughCache.test.ts`, `getDocsWithCache.test.ts` and `getDocWithCache.test.ts` in `packages/firebase-kit-client/src/firestore/internal/`.
+
+## Assumptions
+
+- The Todoist task's secondary point (`cause`) is moot, because no wrapped error survives.
+- Existing tests that assert whole-read retries, or a cached result after a wipe during the fetch, change to the behavior above. The lost `createStore` race test (`getDocWithCache.test.ts` line 355) keeps its recovery, without the backoff.
+- The comments and the client README lines that describe the retry loop are updated. Public signatures stay, so this is a `fix` with no `BREAKING CHANGE` footer.
+- Not verified on a real iOS webview.
+
+## Proposal
+
+Issue: a store reset makes `readThroughCache` and `getDocsWithCache` stall up to 7s, refetch, and throw a bare error.
+Fix: no retry loop. A read reset reopens once then counts as a miss, and write and drop resets are ignored, so each call fetches at most once.
+Skips: spec and critic, since it fits one module with no API change.
