@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { isMap } from './isMap.js'
-import { getTypeToken, maskProps } from './maskProps.js'
+import { getTypeToken } from './getTypeToken.js'
+import { maskProps } from './maskProps.js'
 import { readPath } from './readPath.js'
 import { writePath } from './writePath.js'
 
