@@ -13,6 +13,16 @@ export interface CacheMetadata {
 }
 
 /**
+ * Metadata for collections cached by incremental queries.
+ */
+export interface SyncMetadata {
+  /**
+   * When a query last brought the cache up to date (milliseconds since epoch).
+   */
+  syncedAt: number
+}
+
+/**
  * Metadata for caching individual documents.
  */
 export interface DocumentCacheMetadata {

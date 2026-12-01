@@ -12,7 +12,11 @@ import { readStore } from './readStore.js'
  */
 interface CachedValue<T> {
   value: T
-  fresh: boolean
+  /**
+   * A function is called once the read is done, so a store reset it throws
+   * reaches the caller rather than counting as a reset of this cache.
+   */
+  fresh: boolean | (() => boolean)
 }
 
 /**
@@ -26,9 +30,9 @@ export interface ReadThroughCacheOptions<T> {
   isOnline: boolean
 
   /**
-   * Open the backing store and hand back its token. Called once, and once more
-   * when reading the cache hits a store reset. A reset it throws counts as a
-   * miss, and nothing is written to the cache.
+   * Open the backing store and hand back its token. Called once, and up to
+   * twice more when reading the cache hits a store reset. A reset it throws
+   * counts as a miss, and nothing is written to the cache.
    */
   openStore: () => Promise<GetSetDelStoreToken>
 
@@ -78,7 +82,7 @@ export interface ReadThroughCacheOptions<T> {
  * - connectivity + cache    → serve stale, cache untouched
  * - connectivity, no cache  → throw ConnectivityError (blocking page)
  * - fatal error             → propagate
- * - store reset on read     → reopen once, then treat as a miss
+ * - store reset on read     → reopen up to twice, then treat as a miss
  * - store reset on write    → ignore, return the result
  * - store reset on drop     → ignore, return the result
  */
@@ -90,13 +94,13 @@ export const readThroughCache = async <T>(
     (openedToken) => options.readCache(openedToken),
   )
 
-  // A fresh cache needs no network.
-  if (cached?.fresh) {
+  const fresh =
+    typeof cached?.fresh === 'function' ? cached.fresh() : cached?.fresh
+
+  if (cached && fresh) {
     return cached.value
   }
 
-  // While offline, serve the saved copy if we have one, because otherwise there
-  // is nothing to show.
   if (!options.isOnline) {
     if (cached) {
       return cached.value
@@ -105,14 +109,11 @@ export const readThroughCache = async <T>(
     throw new ConnectivityError(ConnectionStatus.Offline)
   }
 
-  // The cache is stale or absent, so fetch a fresh value.
   let data: T | undefined
 
   try {
     data = await options.fetch()
   } catch (error) {
-    // A connectivity failure serves the saved copy and leaves the cache
-    // untouched. With no saved copy, or on a fatal error, propagate.
     if (error instanceof ConnectivityError && cached) {
       return cached.value
     }
@@ -120,7 +121,6 @@ export const readThroughCache = async <T>(
     throw error
   }
 
-  // The entity no longer exists on the backend, so drop the stale cache entry.
   if (data === undefined) {
     if (cached && storeToken) {
       await ignoreStoreReset(() => options.dropCache(storeToken, cached.value))
@@ -129,7 +129,6 @@ export const readThroughCache = async <T>(
     return undefined
   }
 
-  // Overwrite the cache with the fresh value and return it.
   if (storeToken) {
     const value = data
 

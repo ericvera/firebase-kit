@@ -1,5 +1,5 @@
 import type { DocumentData } from 'firebase/firestore/lite'
-import { createStore, delMany, entries, setMany } from 'getsetdel'
+import { createStore, delMany, entries, getMeta } from 'getsetdel'
 import { ConnectivityError } from '../../connectivity/index.js'
 import { FirestoreVariant } from '../constants.js'
 import { reviveTimestamps } from '../reviveTimestamps.js'
@@ -13,8 +13,10 @@ import type {
 import { mergeDocumentsById } from './mergeDocumentsById.js'
 import { ignoreStoreReset } from './ignoreStoreReset.js'
 import { readStore } from './readStore.js'
+import { saveSyncedDocuments } from './saveSyncedDocuments.js'
 import { trackLatestDocumentTimestamp } from './trackLatestDocumentTimestamp.js'
 import { trackOldestCacheTime } from './trackOldestCacheTime.js'
+import type { SyncMetadata } from './types.js'
 
 export const createGetDocsWithCache = (
   dependencies: FirestoreUtilsDependencies,
@@ -39,8 +41,6 @@ export const createGetDocsWithCache = (
   ): Promise<T[]> => {
     const { name, version, tags, key } = options
 
-    // - Open the store with the key (e.g. an owning entity id) and load its
-    // cached documents
     const { storeToken, cached } = await readStore(
       () =>
         createStore({
@@ -49,13 +49,16 @@ export const createGetDocsWithCache = (
           ...(tags === undefined ? {} : { tags }),
           ...(key === undefined ? {} : { key }),
         }),
-      (openedToken) => entries<CachedDocument<DBT>>(openedToken),
+      async (openedToken) => ({
+        // Read first, so the sync time is never newer than the documents.
+        metadata: await getMeta<SyncMetadata>(openedToken),
+        entries: await entries<CachedDocument<DBT>>(openedToken),
+      }),
     )
-    const cachedEntries = cached ?? []
+    const cachedEntries = cached?.entries ?? []
     const cachedDocuments: T[] = []
     const itemsToRemove: string[] = []
 
-    // Process cached entries
     let latestDocumentTimestamp: FirestoreTimestamp | undefined
     let oldestCachedAt: number | undefined
 
@@ -66,24 +69,21 @@ export const createGetDocsWithCache = (
       )
 
       const document = {
-        id: docId,
         ...revivedData.data,
+        id: docId,
       } as T
 
-      // Check if item should be removed
       if (options.shouldRemove?.(document)) {
         itemsToRemove.push(docId)
       } else {
         cachedDocuments.push(document)
 
-        // Track latest document timestamp for incremental queries
         latestDocumentTimestamp = trackLatestDocumentTimestamp(
           latestDocumentTimestamp,
           revivedData.data,
           options.syncProp,
         )
 
-        // Track oldest cache time for refresh decision
         oldestCachedAt = trackOldestCacheTime(
           oldestCachedAt,
           revivedData.meta.cachedAt,
@@ -91,7 +91,6 @@ export const createGetDocsWithCache = (
       }
     }
 
-    // Remove items from cache if needed
     if (storeToken && itemsToRemove.length > 0) {
       await ignoreStoreReset(() => delMany(storeToken, itemsToRemove))
     }
@@ -102,22 +101,22 @@ export const createGetDocsWithCache = (
       return cachedDocuments
     }
 
-    // If we have cached data, check if we should refresh
+    // Stores written before syncs were recorded have no sync time.
+    const lastCachedAt = cached?.metadata?.syncedAt ?? oldestCachedAt
+
     if (
       cachedDocuments.length > 0 &&
       options.shouldRefresh !== undefined &&
-      !options.shouldRefresh(oldestCachedAt)
+      !options.shouldRefresh(lastCachedAt)
     ) {
       return cachedDocuments
     }
 
-    // Attempt network fetch with connectivity handling
     try {
       const documents = await dependencies.withConnectivityHandling(
         async () => {
           const { getDocs } = await import('firebase/firestore/lite')
 
-          // Use warmupQuery for initial load if provided and cache is empty
           const query =
             !latestDocumentTimestamp && options.warmupQuery
               ? await options.warmupQuery()
@@ -126,54 +125,27 @@ export const createGetDocsWithCache = (
           const querySnapshot = await getDocs(query)
 
           return querySnapshot.docs.map((doc) => ({
-            id: doc.id,
             ...doc.data(),
+            id: doc.id,
           })) as T[]
         },
       )
 
-      // Filter out documents to remove, and track which ones they are
-      // from cache
       const filteredDocuments: T[] = []
       const additionalItemsToRemove: string[] = []
 
       for (const doc of documents) {
         if (options.shouldRemove?.(doc)) {
-          // Document should be removed - add to removal list for cache
-          // cleanup
           additionalItemsToRemove.push(doc.id)
         } else {
-          // Document is valid - keep it
           filteredDocuments.push(doc)
         }
       }
 
-      // Remove items from cache that came back from query but should be
-      // removed
       if (storeToken && additionalItemsToRemove.length > 0) {
         await ignoreStoreReset(() =>
           delMany(storeToken, additionalItemsToRemove),
         )
-      }
-
-      // Cache new documents (only those not filtered out)
-      if (storeToken && filteredDocuments.length > 0) {
-        const currentTime = Date.now()
-        const cacheEntries: [string, CachedDocument<DBT>][] =
-          filteredDocuments.map((doc) => {
-            const { id, ...dataWithoutId } = doc
-
-            const cacheItem: CachedDocument<DBT> = {
-              data: dataWithoutId as unknown as DBT,
-              meta: {
-                cachedAt: currentTime,
-              },
-            }
-
-            return [id, cacheItem]
-          })
-
-        await ignoreStoreReset(() => setMany(storeToken, cacheEntries))
       }
 
       // A removed document may still have an older copy among the cached ones,
@@ -183,19 +155,35 @@ export const createGetDocsWithCache = (
         (doc) => !removedIds.has(doc.id),
       )
 
-      // Return the merged result, where new documents win over cached ones
-      return mergeDocumentsById(keptDocuments, filteredDocuments)
-    } catch (error) {
-      // Handle connectivity errors by falling back to cache
-      if (error instanceof ConnectivityError) {
-        if (cachedDocuments.length > 0) {
-          return cachedDocuments
-        }
-        // No cache available - re-throw the connectivity error
-        throw error
+      if (storeToken) {
+        const syncedAt = Date.now()
+        const cacheEntries: [string, CachedDocument<DBT>][] =
+          filteredDocuments.map((doc) => {
+            const { id, ...dataWithoutId } = doc
+
+            return [
+              id,
+              {
+                data: dataWithoutId as unknown as DBT,
+                meta: { cachedAt: syncedAt },
+              },
+            ]
+          })
+
+        await saveSyncedDocuments({
+          storeToken,
+          documents: cacheEntries,
+          heldIds: keptDocuments.map((doc) => doc.id),
+          syncedAt,
+        })
       }
 
-      // Fatal error - propagate
+      return mergeDocumentsById(keptDocuments, filteredDocuments)
+    } catch (error) {
+      if (error instanceof ConnectivityError && cachedDocuments.length > 0) {
+        return cachedDocuments
+      }
+
       throw error
     }
   }

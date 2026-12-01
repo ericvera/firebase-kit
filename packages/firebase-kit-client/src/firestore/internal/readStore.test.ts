@@ -7,6 +7,7 @@ const createResetError = () => new GetSetDelResetError('store reset', 'entries')
 
 let firstToken: GetSetDelStoreToken
 let secondToken: GetSetDelStoreToken
+let thirdToken: GetSetDelStoreToken
 
 const openStore = vi.fn<() => Promise<GetSetDelStoreToken>>()
 const read = vi.fn<(storeToken: GetSetDelStoreToken) => Promise<string>>()
@@ -14,8 +15,12 @@ const read = vi.fn<(storeToken: GetSetDelStoreToken) => Promise<string>>()
 beforeEach(async () => {
   firstToken = await createStore({ name: 'read-store-1' })
   secondToken = await createStore({ name: 'read-store-2' })
+  thirdToken = await createStore({ name: 'read-store-3' })
 
-  openStore.mockResolvedValueOnce(firstToken).mockResolvedValueOnce(secondToken)
+  openStore
+    .mockResolvedValueOnce(firstToken)
+    .mockResolvedValueOnce(secondToken)
+    .mockResolvedValueOnce(thirdToken)
   read.mockResolvedValue('cached')
 })
 
@@ -40,15 +45,27 @@ it('reads again through a second token after one read reset', async () => {
   expect(read.mock.calls[1]?.[0]).toBe(secondToken)
 })
 
-it('counts a second read reset as a miss and keeps the second token', async () => {
+it('reads again through a third token after two read resets', async () => {
+  read
+    .mockRejectedValueOnce(createResetError())
+    .mockRejectedValueOnce(createResetError())
+
+  const result = await readStore(openStore, read)
+
+  expect(result.storeToken).toBe(thirdToken)
+  expect(result.cached).toEqual('cached')
+  expect(openStore).toHaveBeenCalledTimes(3)
+})
+
+it('counts a third read reset as a miss and keeps the third token', async () => {
   read.mockRejectedValue(createResetError())
 
   const result = await readStore(openStore, read)
 
-  expect(result.storeToken).toBe(secondToken)
+  expect(result.storeToken).toBe(thirdToken)
   expect(result.cached).toBeUndefined()
-  expect(openStore).toHaveBeenCalledTimes(2)
-  expect(read).toHaveBeenCalledTimes(2)
+  expect(openStore).toHaveBeenCalledTimes(3)
+  expect(read).toHaveBeenCalledTimes(3)
 })
 
 it('returns no token after a single open that resets', async () => {

@@ -308,6 +308,57 @@ it.each([
   },
 )
 
+it('propagates a reset raised by the freshness check after one read', async () => {
+  const calls = createCalls()
+  const resetError = createResetError()
+
+  const failing = readThroughCache(
+    createOptions(calls, {
+      readCache: () => {
+        calls.reads += 1
+
+        return Promise.resolve({
+          value: 'cached',
+          fresh: () => {
+            throw resetError
+          },
+        })
+      },
+    }),
+  )
+
+  // Verify that the caller's own reset is not taken for a reset of this cache
+  await expect(failing).rejects.toBe(resetError)
+  expect(calls.reads).toEqual(1)
+  expect(calls.fetches).toEqual(0)
+})
+
+it('serves a cache its freshness check calls fresh', async () => {
+  const calls = createCalls()
+
+  const result = await readThroughCache(
+    createOptions(calls, {
+      readCache: () => Promise.resolve({ value: 'cached', fresh: () => true }),
+    }),
+  )
+
+  expect(result).toEqual('cached')
+  expect(calls.fetches).toEqual(0)
+})
+
+it('refreshes a cache its freshness check calls stale', async () => {
+  const calls = createCalls()
+
+  const result = await readThroughCache(
+    createOptions(calls, {
+      readCache: () => Promise.resolve({ value: 'cached', fresh: () => false }),
+    }),
+  )
+
+  expect(result).toEqual('fresh')
+  expect(calls.fetches).toEqual(1)
+})
+
 it('drops through the reopened store when the entity is gone', async () => {
   vi.useFakeTimers()
 
@@ -330,7 +381,7 @@ it('drops through the reopened store when the entity is gone', async () => {
   expect(vi.getTimerCount()).toEqual(0)
 })
 
-it('treats a second reset while reading as a miss', async () => {
+it('treats a third reset while reading as a miss', async () => {
   vi.useFakeTimers()
 
   const calls = createCalls()
@@ -339,17 +390,17 @@ it('treats a second reset while reading as a miss', async () => {
     createOptions(calls, { readCache: resetEveryRead(calls) }),
   )
 
-  // Verify that a store that keeps resetting is bounded at one reopen and then
+  // Verify that a store that keeps resetting is bounded at two reopens and then
   // costs a single fetch rather than failing the read
   expect(result).toEqual('fresh')
-  expect(calls.opened).toHaveLength(2)
-  expect(calls.reads).toEqual(2)
+  expect(calls.opened).toHaveLength(3)
+  expect(calls.reads).toEqual(3)
   expect(calls.fetches).toEqual(1)
   expect(vi.getTimerCount()).toEqual(0)
 
-  // Verify that the write still went through the second token
-  expect(calls.tokens).toHaveLength(3)
-  expect(calls.tokens[2]).toBe(calls.opened[1])
+  // Verify that the write still went through the third token
+  expect(calls.tokens).toHaveLength(4)
+  expect(calls.tokens[3]).toBe(calls.opened[2])
 })
 
 it('throws ConnectivityError when offline and every read resets', async () => {

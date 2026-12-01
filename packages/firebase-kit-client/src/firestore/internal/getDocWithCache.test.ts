@@ -1,5 +1,5 @@
 import type { DocumentData, DocumentReference } from 'firebase/firestore/lite'
-import { createStore, get, set } from 'getsetdel'
+import { createStore, get, GetSetDelResetError, set } from 'getsetdel'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { simulateStoreReset } from '../../__mocks__/getsetdel/index.js'
 import { createTestFirestoreDependencies } from '../../__test__/utils/createTestFirestoreDependencies.js'
@@ -448,8 +448,8 @@ it('recovers three concurrent reads issued after a wipe', async () => {
 
   const getDocWithCache = createGetDocWithCache(createDependencies())
 
-  // The losers reopen at once, before the winner has cached anything, so even
-  // a cache the caller calls fresh has nothing to serve and each one fetches.
+  // The losers reopen at once, before the winner has cached anything, so they
+  // have nothing to serve and join the request the winner is making.
   const options = {
     ...baseOptions(),
     shouldRefresh: () => false,
@@ -469,8 +469,144 @@ it('recovers three concurrent reads issued after a wipe', async () => {
   const expected = { id: 'space-1', name: 'A space' }
 
   // Verify that a fan-out onto a wiped store converges on the store the
-  // winning open created, at no more than one fetch per read
+  // winning open created, at one fetch between them
   expect(results).toEqual([expected, expected, expected])
-  expect(fetches).toEqual(3)
+  expect(fetches).toEqual(1)
   expect(vi.getTimerCount()).toEqual(0)
+})
+
+it.each([
+  ['online', true],
+  ['offline', false],
+])('propagates a reset raised by shouldRefresh while %s', async (_, onLine) => {
+  vi.stubGlobal('navigator', { onLine })
+  await set(await openStore(), 'space-1', {
+    data: { name: 'cached space' },
+    meta: { cachedAt: 1 },
+  })
+
+  const resetError = new GetSetDelResetError('other store', 'store reset')
+  let runs = 0
+
+  const getDocWithCache = createGetDocWithCache(createDependencies())
+
+  const failing = getDocWithCache({
+    ...baseOptions(),
+    shouldRefresh: () => {
+      runs += 1
+
+      throw resetError
+    },
+  })
+
+  // Verify that a reset of some other store the caller uses arrives as is,
+  // after a single run, and does not discard the saved document
+  await expect(failing).rejects.toBe(resetError)
+  expect(runs).toEqual(1)
+})
+
+it.each([
+  ['cached', false],
+  ['fetched', true],
+])(
+  'keeps the Firestore id over an id field of a %s document',
+  async (_, refresh) => {
+    state.remote = { id: 'x' }
+    await set(await openStore(), 'space-1', {
+      data: { id: 'x' },
+      meta: { cachedAt: 1 },
+    })
+
+    const getDocWithCache = createGetDocWithCache(createDependencies())
+
+    const result = await getDocWithCache({
+      ...baseOptions(),
+      shouldRefresh: () => refresh,
+    })
+
+    expect(result).toEqual({ id: 'space-1' })
+  },
+)
+
+it('makes its own request when the one it joined fails', async () => {
+  vi.useFakeTimers()
+  state.remote = { name: 'A space' }
+  await import('firebase/firestore/lite')
+
+  const getDocWithCache = createGetDocWithCache(createDependencies())
+  const refError = new Error('no ref')
+  let rejectRef: ((error: Error) => void) | undefined
+  let fetches = 0
+
+  const loser = {
+    ...baseOptions(),
+    getRef: () => {
+      fetches += 1
+
+      return getRef()
+    },
+  }
+
+  wipeStoreOnNextOpen()
+
+  const losing = getDocWithCache(loser)
+  const winning = getDocWithCache({
+    ...baseOptions(),
+    getRef: () =>
+      new Promise<DocumentReference>((_, reject) => {
+        rejectRef = reject
+      }),
+  })
+  const winningFailure = expect(winning).rejects.toBe(refError)
+
+  await vi.waitFor(() => {
+    expect(rejectRef).toBeDefined()
+  })
+  rejectRef?.(refError)
+
+  // Verify that the failure reaches only the read that made the request
+  await winningFailure
+  expect(await losing).toEqual({ id: 'space-1', name: 'A space' })
+  expect(fetches).toEqual(1)
+})
+
+it('does not join a request made before its own call started', async () => {
+  vi.useFakeTimers()
+  state.remote = { name: 'A space' }
+  await import('firebase/firestore/lite')
+
+  const getDocWithCache = createGetDocWithCache(createDependencies())
+  let resolveRef: ((ref: DocumentReference) => void) | undefined
+  let fetches = 0
+
+  const earlier = getDocWithCache({
+    ...baseOptions(),
+    getRef: () =>
+      new Promise<DocumentReference>((resolve) => {
+        resolveRef = resolve
+      }),
+  })
+
+  await vi.waitFor(() => {
+    expect(resolveRef).toBeDefined()
+  })
+
+  wipeStoreOnNextOpen()
+
+  const later = await getDocWithCache({
+    ...baseOptions(),
+    getRef: () => {
+      fetches += 1
+
+      return getRef()
+    },
+  })
+
+  // Verify that a read does not get an answer older than its own call, even
+  // after a reset
+  expect(later).toEqual({ id: 'space-1', name: 'A space' })
+  expect(fetches).toEqual(1)
+
+  resolveRef?.({} as DocumentReference)
+  await earlier
 })

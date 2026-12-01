@@ -1,4 +1,4 @@
-import type { DocumentData } from 'firebase/firestore/lite'
+import type { DocumentData, DocumentSnapshot } from 'firebase/firestore/lite'
 import { createStore, del, get, set } from 'getsetdel'
 import { FirestoreVariant } from '../constants.js'
 import { reviveTimestamps } from '../reviveTimestamps.js'
@@ -10,9 +10,18 @@ import type {
 } from '../types.js'
 import { readThroughCache } from './readThroughCache.js'
 
+interface SnapshotRequest {
+  /** Position of the request among all those this factory has made. */
+  order: number
+  snapshot: Promise<DocumentSnapshot>
+}
+
 export const createGetDocWithCache = (
   dependencies: FirestoreUtilsDependencies,
 ) => {
+  const requests = new Map<string, SnapshotRequest>()
+  let requestCount = 0
+
   /**
    * Fetches and caches a single Firestore document with offline support.
    *
@@ -37,18 +46,59 @@ export const createGetDocWithCache = (
     options: GetDocWithCacheOptions<DBT>,
   ): Promise<T | undefined> => {
     const { name, version, tags } = options
+    const requestKey = JSON.stringify([name, version, options.id])
+    const requestsBefore = requestCount
+    let opens = 0
+
+    const requestSnapshot = async (): Promise<DocumentSnapshot> => {
+      // No need to revive timestamps as the Firestore lib takes care of it.
+      const { getDoc } = await import('firebase/firestore/lite')
+      const pending = requests.get(requestKey)
+
+      // Reads that lost a race to reopen a wiped store find nothing cached yet,
+      // so they reuse the winner's request. One made before this call started
+      // could predate a write the caller expects to see.
+      if (opens > 1 && pending && pending.order > requestsBefore) {
+        try {
+          return await pending.snapshot
+        } catch {
+          // The request belongs to another caller, so its failure is not ours
+          // to report and this read makes its own.
+        }
+      }
+
+      const fetchSnapshot = async (): Promise<DocumentSnapshot> =>
+        getDoc(await options.getRef(options.id))
+
+      requestCount += 1
+
+      const request = { order: requestCount, snapshot: fetchSnapshot() }
+
+      requests.set(requestKey, request)
+
+      try {
+        return await request.snapshot
+      } finally {
+        if (requests.get(requestKey) === request) {
+          requests.delete(requestKey)
+        }
+      }
+    }
 
     return readThroughCache<T>({
       isOnline: navigator.onLine || !!options.inEmulator,
 
       // Reopened on every call rather than captured, so a reopen after a reset
       // yields a token the current store matches.
-      openStore: () =>
-        createStore({
+      openStore: () => {
+        opens += 1
+
+        return createStore({
           name,
           version: (version ?? 0) + dependencies.cacheVersion,
           ...(tags === undefined ? {} : { tags }),
-        }),
+        })
+      },
 
       readCache: async (storeToken) => {
         const cachedEntry = await get<CachedDocument<DBT>>(
@@ -66,9 +116,9 @@ export const createGetDocWithCache = (
         )
 
         return {
-          value: { id: options.id, ...revived.data } as T,
+          value: { ...revived.data, id: options.id } as T,
           // No refresh policy → always stale, so we refresh when online.
-          fresh:
+          fresh: () =>
             options.shouldRefresh !== undefined &&
             !options.shouldRefresh(revived),
         }
@@ -76,15 +126,12 @@ export const createGetDocWithCache = (
 
       fetch: () =>
         dependencies.withConnectivityHandling(async () => {
-          // No need to revive timestamps as the Firestore lib takes care of it.
-          const { getDoc } = await import('firebase/firestore/lite')
-
-          const dataSnapshot = await getDoc(await options.getRef(options.id))
-          const data = dataSnapshot.data()
+          const snapshot = await requestSnapshot()
+          const data = snapshot.data()
 
           return data === undefined
             ? undefined
-            : ({ id: options.id, ...data } as T)
+            : ({ ...data, id: options.id } as T)
         }),
 
       writeCache: async (storeToken, value) => {

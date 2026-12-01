@@ -318,7 +318,7 @@ it('serves the cache without fetching when shouldRefresh says no', async () => {
   expect(result.map((doc) => doc.id)).toEqual(['entry-1'])
 })
 
-it('passes the oldest cache time to the refresh decision', async () => {
+it('passes the oldest cache time when no sync was recorded', async () => {
   await seedStore([
     ['entry-1', { data: { total: 100 }, meta: { cachedAt: 500 } }],
     ['entry-2', { data: { total: 200 }, meta: { cachedAt: 100 } }],
@@ -336,8 +336,86 @@ it('passes the oldest cache time to the refresh decision', async () => {
     },
   })
 
-  // Verify: the collection is judged by its stalest document, not its newest
+  // Verify that a store with no recorded sync is judged by its stalest
+  // document, not its newest
   expect(seen).toEqual([100])
+})
+
+it.each([
+  ['no documents', []],
+  [
+    'one new document',
+    [{ id: 'entry-2', data: { updated: new Timestamp(20, 0) } }],
+  ],
+])(
+  'passes the last sync time after a refresh that fetched %s',
+  async (_, remote) => {
+    vi.useFakeTimers()
+    vi.setSystemTime(5000)
+    await seedSyncedDocument()
+    state.remote = remote
+
+    const seen: (number | undefined)[] = []
+    const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+    await getDocsWithCache(baseOptions())
+    vi.setSystemTime(6000)
+    await getDocsWithCache({
+      ...baseOptions(),
+      shouldRefresh: (cachedAt) => {
+        seen.push(cachedAt)
+
+        return false
+      },
+    })
+
+    // Verify that entry-1, cached at 1 and never refetched, does not keep the
+    // collection looking stale after a successful refresh
+    expect(seen).toEqual([5000])
+    expect(state.queriedVia).toEqual(['getQuery'])
+  },
+)
+
+it('does not record a sync when the fetch fails', async () => {
+  await seedSyncedDocument()
+  state.fetchError = new ConnectivityError(ConnectionStatus.Unstable)
+
+  const seen: (number | undefined)[] = []
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  await getDocsWithCache(baseOptions())
+  await getDocsWithCache({
+    ...baseOptions(),
+    shouldRefresh: (cachedAt) => {
+      seen.push(cachedAt)
+
+      return false
+    },
+  })
+
+  expect(seen).toEqual([1])
+})
+
+it('keeps the Firestore id of documents with an id field of their own', async () => {
+  state.remote = [
+    { id: 'entry-1', data: { id: 'x', cancelled: true } },
+    { id: 'entry-2', data: { id: 'x', cancelled: false } },
+  ]
+
+  await seedStore([
+    ['entry-3', { data: { id: 'x', cancelled: false }, meta: { cachedAt: 1 } }],
+  ])
+
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  const result = await getDocsWithCache({
+    ...baseOptions(),
+    shouldRemove: (doc) => Boolean((doc as { cancelled?: boolean }).cancelled),
+  })
+
+  // Verify that removing entry-1 takes neither of the other documents with it
+  expect(result.map((doc) => doc.id)).toEqual(['entry-3', 'entry-2'])
+  expect(await storedIds()).toEqual(['entry-3', 'entry-2'])
 })
 
 it('falls back to the cache when the fetch fails on connectivity', async () => {
@@ -414,10 +492,10 @@ it('runs one full query when every cache read resets', async () => {
 
   const result = await getDocsWithCache(baseOptions())
 
-  // Verify that a second reset is a miss, so the query has no since-timestamp
+  // Verify that a third reset is a miss, so the query has no since-timestamp
   // and only the fetched documents come back
   expect(result.map((doc) => doc.id)).toEqual(['entry-2'])
-  expect(readEntries).toHaveBeenCalledTimes(2)
+  expect(readEntries).toHaveBeenCalledTimes(3)
   expect(state.querySince).toEqual([undefined])
   expect(vi.getTimerCount()).toEqual(0)
 
