@@ -68,6 +68,8 @@ takes the same major.
   one function is a factory may be named after the function it builds, so
   `getDoc.ts` exports `createGetDoc`. Constants files and type exports are
   exempt.
+- Types, enums and module-level constant values are PascalCase, never ALL_CAPS.
+  Everything else is camelCase, functions included.
 - No leftover debug code, meaning print, console and debugger statements or
   commented-out code.
 - Every comment explains why, or a non-obvious what. None restates the code.

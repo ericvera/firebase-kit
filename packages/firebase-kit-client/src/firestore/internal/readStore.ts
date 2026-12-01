@@ -3,7 +3,7 @@ import { GetSetDelResetError } from 'getsetdel'
 
 // Concurrent opens after a wipe can invalidate each other's tokens, so a single
 // reopen can lose that race again.
-const MAX_OPENS = 3
+const MaxOpens = 3
 
 interface StoreRead<T> {
   /** Undefined when opening the store reset, so nothing can be written. */
@@ -22,7 +22,7 @@ export const readStore = async <T>(
 ): Promise<StoreRead<T>> => {
   let storeToken: GetSetDelStoreToken | undefined
 
-  for (let opens = 0; opens < MAX_OPENS; opens++) {
+  for (let opens = 0; opens < MaxOpens; opens++) {
     // A failed reopen must not leave the dead token from an earlier open.
     storeToken = undefined
 
