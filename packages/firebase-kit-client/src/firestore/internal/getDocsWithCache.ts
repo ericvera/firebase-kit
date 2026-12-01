@@ -11,7 +11,8 @@ import type {
   WithID,
 } from '../types.js'
 import { mergeDocumentsById } from './mergeDocumentsById.js'
-import { ignoreStoreReset, readStore } from './storeResets.js'
+import { ignoreStoreReset } from './ignoreStoreReset.js'
+import { readStore } from './readStore.js'
 import { trackLatestDocumentTimestamp } from './trackLatestDocumentTimestamp.js'
 import { trackOldestCacheTime } from './trackOldestCacheTime.js'
 

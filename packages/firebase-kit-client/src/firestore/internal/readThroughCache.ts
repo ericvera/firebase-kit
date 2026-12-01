@@ -3,7 +3,8 @@ import {
   ConnectionStatus,
   ConnectivityError,
 } from '../../connectivity/index.js'
-import { ignoreStoreReset, readStore } from './storeResets.js'
+import { ignoreStoreReset } from './ignoreStoreReset.js'
+import { readStore } from './readStore.js'
 
 /**
  * A cached value paired with whether it is still fresh enough to serve without

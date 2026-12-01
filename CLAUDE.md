@@ -64,6 +64,10 @@ takes the same major.
 
 ## Code and prose conventions
 
+- One exported function per file, and the file is named after it. A file whose
+  one function is a factory may be named after the function it builds, so
+  `getDoc.ts` exports `createGetDoc`. Constants files and type exports are
+  exempt.
 - No leftover debug code, meaning print, console and debugger statements or
   commented-out code.
 - Every comment explains why, or a non-obvious what. None restates the code.

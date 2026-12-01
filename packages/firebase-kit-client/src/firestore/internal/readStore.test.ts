@@ -1,7 +1,7 @@
 import type { GetSetDelStoreToken } from 'getsetdel'
 import { createStore, GetSetDelResetError } from 'getsetdel'
 import { beforeEach, expect, it, vi } from 'vitest'
-import { ignoreStoreReset, readStore } from './storeResets.js'
+import { readStore } from './readStore.js'
 
 const createResetError = () => new GetSetDelResetError('store reset', 'entries')
 
@@ -12,8 +12,8 @@ const openStore = vi.fn<() => Promise<GetSetDelStoreToken>>()
 const read = vi.fn<(storeToken: GetSetDelStoreToken) => Promise<string>>()
 
 beforeEach(async () => {
-  firstToken = await createStore({ name: 'store-resets-1' })
-  secondToken = await createStore({ name: 'store-resets-2' })
+  firstToken = await createStore({ name: 'read-store-1' })
+  secondToken = await createStore({ name: 'read-store-2' })
 
   openStore.mockResolvedValueOnce(firstToken).mockResolvedValueOnce(secondToken)
   read.mockResolvedValue('cached')
@@ -85,19 +85,4 @@ it.each([
 
   await expect(readStore(openStore, read)).rejects.toBe(storeError)
   expect(openStore).toHaveBeenCalledTimes(1)
-})
-
-it('ignores a reset raised by the operation', async () => {
-  const operation = vi.fn(() => Promise.reject(createResetError()))
-
-  await expect(ignoreStoreReset(operation)).resolves.toBeUndefined()
-  expect(operation).toHaveBeenCalledTimes(1)
-})
-
-it('propagates any other error raised by the operation', async () => {
-  const storeError = new Error('IndexedDB is unavailable')
-
-  await expect(ignoreStoreReset(() => Promise.reject(storeError))).rejects.toBe(
-    storeError,
-  )
 })
