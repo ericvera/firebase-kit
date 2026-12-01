@@ -338,3 +338,22 @@ it('returns document data without logging when query has exactly one result with
   expect(result?.displayName).toBe('Test Person Details')
   expect(vi.mocked(logger.error)).not.toHaveBeenCalled()
 })
+
+it('keeps the Firestore id over an id field in the data', async () => {
+  await addPersonToDB(now, {
+    id: TestPersonID1,
+    handle: 'withid',
+    displayName: 'Person 1',
+  })
+  // An id field the document type does not declare, as older data can hold.
+  await personRefs
+    .doc(TestPersonID1)
+    .set({ id: 'x' } as object, { merge: true })
+
+  const result = await checkDocumentInQueryExists(
+    personRefs.personByHandleQuery('withid'),
+    { auth: authData, errorIfEmpty: 'Person not found' },
+  )
+
+  expect(result.id).toBe(TestPersonID1)
+})

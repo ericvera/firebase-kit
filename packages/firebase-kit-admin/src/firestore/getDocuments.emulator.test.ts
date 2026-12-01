@@ -86,3 +86,13 @@ it('returns the entity and undefined in ref order through a transaction reader',
     ]
   `)
 })
+
+it('keeps the Firestore id over an id field in the data', async () => {
+  await addSpaceToDB(now)
+  // An id field the document type does not declare, as older data can hold.
+  await spaceRefs.doc(TestSpaceID1).set({ id: 'x' } as object, { merge: true })
+
+  const result = await getDocuments([spaceRefs.doc(TestSpaceID1)])
+
+  expect(result[0]?.id).toBe(TestSpaceID1)
+})

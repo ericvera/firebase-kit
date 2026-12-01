@@ -117,3 +117,21 @@ it('returns every matching document with its id through a transaction reader', a
     ]
   `)
 })
+
+it('keeps the Firestore id over an id field in the data', async () => {
+  await addPersonToDB(now, {
+    id: TestPersonID1,
+    handle: 'withid',
+    displayName: 'Person 1',
+  })
+  // An id field the document type does not declare, as older data can hold.
+  await personRefs
+    .doc(TestPersonID1)
+    .set({ id: 'x' } as object, { merge: true })
+
+  const result = await getDocumentsFromQuery(
+    personRefs.personByHandleQuery('withid'),
+  )
+
+  expect(result.map((person) => person.id)).toEqual([TestPersonID1])
+})
