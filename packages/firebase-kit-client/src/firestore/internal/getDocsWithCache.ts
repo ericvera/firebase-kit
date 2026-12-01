@@ -95,8 +95,8 @@ export const createGetDocsWithCache = (
       await ignoreStoreReset(() => delMany(storeToken, itemsToRemove))
     }
 
-    // Quick offline check — avoid network calls entirely. Surfacing the
-    // offline state to the user is the app's job, not this layer's.
+    // Avoid network calls entirely while offline. Surfacing the offline state
+    // to the user is the app's job, not this layer's.
     if (!navigator.onLine && !options.inEmulator) {
       return cachedDocuments
     }
@@ -175,8 +175,15 @@ export const createGetDocsWithCache = (
         await ignoreStoreReset(() => setMany(storeToken, cacheEntries))
       }
 
-      // Return merged result — new documents win over cached ones
-      return mergeDocumentsById(cachedDocuments, filteredDocuments)
+      // A removed document may still have an older copy among the cached ones,
+      // which the merge would otherwise bring back
+      const removedIds = new Set(additionalItemsToRemove)
+      const keptDocuments = cachedDocuments.filter(
+        (doc) => !removedIds.has(doc.id),
+      )
+
+      // Return the merged result, where new documents win over cached ones
+      return mergeDocumentsById(keptDocuments, filteredDocuments)
     } catch (error) {
       // Handle connectivity errors by falling back to cache
       if (error instanceof ConnectivityError) {

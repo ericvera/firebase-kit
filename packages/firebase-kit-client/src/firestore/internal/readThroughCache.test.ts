@@ -308,6 +308,28 @@ it.each([
   },
 )
 
+it('drops through the reopened store when the entity is gone', async () => {
+  vi.useFakeTimers()
+
+  const calls = createCalls()
+
+  const result = await readThroughCache(
+    createOptions(calls, {
+      readCache: resetFirstRead(calls, { value: 'cached', fresh: false }),
+      fetch: () => Promise.resolve(undefined),
+    }),
+  )
+
+  // Verify that the drop uses the second token, because a drop on the dead one
+  // would be ignored and leave the entry behind
+  expect(result).toBeUndefined()
+  expect(calls.dropped).toEqual(['cached'])
+  expect(calls.opened).toHaveLength(2)
+  expect(calls.tokens).toHaveLength(3)
+  expect(calls.tokens[2]).toBe(calls.opened[1])
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
 it('treats a second reset while reading as a miss', async () => {
   vi.useFakeTimers()
 

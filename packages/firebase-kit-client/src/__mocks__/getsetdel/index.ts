@@ -20,7 +20,6 @@ export const {
   queryInventory,
   resetGetSetDelMock,
   set,
-  setMany,
   setMeta,
   simulateStoreReset,
   stubStore,
@@ -32,3 +31,4 @@ export const {
 export const createStore = vi.fn(mock.createStore)
 export const delMany = vi.fn(mock.delMany)
 export const entries = vi.fn(mock.entries)
+export const setMany = vi.fn(mock.setMany)

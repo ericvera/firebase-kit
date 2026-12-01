@@ -15,6 +15,7 @@ import {
   simulateStoreReset,
 } from '../../__mocks__/getsetdel/index.js'
 import { createTestFirestoreDependencies } from '../../__test__/utils/createTestFirestoreDependencies.js'
+import { wipeStoreOnEveryOpen } from '../../__test__/utils/wipeStoreOnEveryOpen.js'
 import {
   ConnectionStatus,
   ConnectivityError,
@@ -130,23 +131,6 @@ const wipeDuringQueryOptions = () => {
       return options.getQuery(since)
     },
   }
-}
-
-/** Makes every store open hand back a store another tab just wiped. */
-const wipeStoreOnEveryOpen = () => {
-  const openReal = vi.mocked(createStore).getMockImplementation()
-
-  if (!openReal) {
-    throw new Error('The getsetdel shim has no createStore implementation')
-  }
-
-  vi.mocked(createStore).mockImplementation(async (storeInfo) => {
-    const storeToken = await openReal(storeInfo)
-
-    await simulateStoreReset(storeToken)
-
-    return storeToken
-  })
 }
 
 let caseCount = 0
@@ -280,6 +264,26 @@ it('drops fetched documents the caller wants removed', async () => {
   // cached, so it cannot come back on the next read
   expect(await storedIds()).toEqual(['entry-2'])
   expect(result.map((doc) => doc.id)).toEqual(['entry-2'])
+})
+
+it('drops a cached document whose fetched version the caller wants removed', async () => {
+  await seedStore([
+    ['entry-1', { data: { cancelled: false }, meta: { cachedAt: 1 } }],
+    ['entry-2', { data: { cancelled: false }, meta: { cachedAt: 1 } }],
+  ])
+  state.remote = [{ id: 'entry-1', data: { cancelled: true } }]
+
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  const result = await getDocsWithCache({
+    ...baseOptions(),
+    shouldRemove: (doc) => Boolean((doc as { cancelled?: boolean }).cancelled),
+  })
+
+  // Verify that the outdated cached copy is not returned in place of the
+  // fetched version that was removed
+  expect(result.map((doc) => doc.id)).toEqual(['entry-2'])
+  expect(await storedIds()).toEqual(['entry-2'])
 })
 
 it('serves the cache without fetching while offline', async () => {
@@ -664,5 +668,42 @@ it.each(['cached', 'fetched'])(
     await expect(failing).rejects.toBe(resetError)
     expect(runs).toEqual(1)
     expect(vi.getTimerCount()).toEqual(0)
+  },
+)
+
+it.each([
+  ['createStore', createStore, false, false],
+  ['entries', readEntries, false, false],
+  ['delMany on cached documents', delMany, true, false],
+  ['delMany on fetched documents', delMany, false, true],
+  ['setMany', setMany, false, false],
+])(
+  'propagates an error from %s that is not a reset',
+  async (_, operation, cachedCancelled, fetchedCancelled) => {
+    await seedStore([
+      [
+        'entry-1',
+        { data: { cancelled: cachedCancelled }, meta: { cachedAt: 1 } },
+      ],
+    ])
+    state.remote = [{ id: 'entry-2', data: { cancelled: fetchedCancelled } }]
+
+    const storeError = new Error('IndexedDB is unavailable')
+
+    vi.mocked<(...args: never[]) => Promise<unknown>>(
+      operation,
+    ).mockRejectedValueOnce(storeError)
+
+    const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+    const failing = getDocsWithCache({
+      ...baseOptions(),
+      shouldRemove: (doc) =>
+        Boolean((doc as { cancelled?: boolean }).cancelled),
+    })
+
+    // Verify that only resets are absorbed, and any other store failure still
+    // reaches the caller as is
+    await expect(failing).rejects.toBe(storeError)
   },
 )

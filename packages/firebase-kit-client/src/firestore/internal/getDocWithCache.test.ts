@@ -3,6 +3,7 @@ import { createStore, get, set } from 'getsetdel'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { simulateStoreReset } from '../../__mocks__/getsetdel/index.js'
 import { createTestFirestoreDependencies } from '../../__test__/utils/createTestFirestoreDependencies.js'
+import { wipeStoreOnEveryOpen } from '../../__test__/utils/wipeStoreOnEveryOpen.js'
 import type { CachedDocument, FirestoreUtilsDependencies } from '../types.js'
 import { createGetDocWithCache } from './getDocWithCache.js'
 
@@ -67,23 +68,6 @@ const wipeStoreOnNextOpen = () => {
     // A frozen clock would give the recreated store the same creation time,
     // which brings the dead token back to life.
     vi.setSystemTime(Date.now() + 1)
-
-    return storeToken
-  })
-}
-
-/** Makes every store open hand back a store another tab just wiped. */
-const wipeStoreOnEveryOpen = () => {
-  const openReal = vi.mocked(createStore).getMockImplementation()
-
-  if (!openReal) {
-    throw new Error('The getsetdel shim has no createStore implementation')
-  }
-
-  vi.mocked(createStore).mockImplementation(async (storeInfo) => {
-    const storeToken = await openReal(storeInfo)
-
-    await simulateStoreReset(storeToken)
 
     return storeToken
   })
