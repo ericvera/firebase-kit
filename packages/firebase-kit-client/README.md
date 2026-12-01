@@ -662,7 +662,7 @@ on what was actually stored. What it adds is what a suite cannot provoke from
 outside: `failEntriesWith` makes every cache read reject with exactly the value
 armed, `simulateStoreReset` leaves the store in the state another tab wiping it
 would produce (it is async — await it), and `stubStore` takes the store out of
-play for the retry-loop cases that need fake timers:
+play for cases on fake timers that must not wait on a real store:
 
 ```typescript
 // src/__mocks__/getsetdel/index.ts

@@ -2,6 +2,7 @@ import type { DocumentData, Query } from 'firebase/firestore/lite'
 import { Timestamp } from 'firebase/firestore/lite'
 import {
   createStore,
+  delMany,
   GetSetDelResetError,
   entries as readEntries,
   setMany,
@@ -11,7 +12,7 @@ import {
   clearEntriesFault,
   failEntriesWith,
   resetGetSetDelMock,
-  stubStore,
+  simulateStoreReset,
 } from '../../__mocks__/getsetdel/index.js'
 import { createTestFirestoreDependencies } from '../../__test__/utils/createTestFirestoreDependencies.js'
 import {
@@ -102,6 +103,51 @@ const storedIds = async (): Promise<string[]> =>
   (await readEntries<CachedDocument<DocumentData>>(await openStore())).map(
     ([id]) => id,
   )
+
+const createResetError = () => new GetSetDelResetError('store reset', 'entries')
+
+/** Seeds one document whose timestamp makes the next query incremental. */
+const seedSyncedDocument = () =>
+  seedStore([
+    [
+      'entry-1',
+      { data: { updated: new Timestamp(10, 0) }, meta: { cachedAt: 1 } },
+    ],
+  ])
+
+/**
+ * `baseOptions` whose query wipes the store, which lands the reset between the
+ * cache read and the writes.
+ */
+const wipeDuringQueryOptions = () => {
+  const options = baseOptions()
+
+  return {
+    ...options,
+    getQuery: async (since: FirestoreTimestamp | undefined) => {
+      await simulateStoreReset(await openStore())
+
+      return options.getQuery(since)
+    },
+  }
+}
+
+/** Makes every store open hand back a store another tab just wiped. */
+const wipeStoreOnEveryOpen = () => {
+  const openReal = vi.mocked(createStore).getMockImplementation()
+
+  if (!openReal) {
+    throw new Error('The getsetdel shim has no createStore implementation')
+  }
+
+  vi.mocked(createStore).mockImplementation(async (storeInfo) => {
+    const storeToken = await openReal(storeInfo)
+
+    await simulateStoreReset(storeToken)
+
+    return storeToken
+  })
+}
 
 let caseCount = 0
 
@@ -332,50 +378,291 @@ it('propagates a fatal fetch error even with a cache present', async () => {
   ).rejects.toThrowErrorMatchingInlineSnapshot(`[Error: permission denied]`)
 })
 
-it('retries the whole read after a store reset', async () => {
+it('reads the cache again from a reopened store after a reset', async () => {
   vi.useFakeTimers()
+  await seedSyncedDocument()
 
-  stubStore()
-  failEntriesWith(new GetSetDelResetError('store reset', 'entries'))
+  vi.mocked(readEntries).mockRejectedValueOnce(createResetError())
+
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  const result = await getDocsWithCache({
+    ...baseOptions(),
+    shouldRefresh: () => false,
+  })
+
+  // Verify that one reset costs one immediate reopen, after which the saved
+  // documents are served without any query
+  expect(result.map((doc) => doc.id)).toEqual(['entry-1'])
+  expect(readEntries).toHaveBeenCalledTimes(2)
+  expect(state.queriedVia).toEqual([])
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
+it('runs one full query when every cache read resets', async () => {
+  vi.useFakeTimers()
+  await seedSyncedDocument()
+
+  failEntriesWith(createResetError())
+  state.remote = [{ id: 'entry-2', data: { total: 250 } }]
+
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  const result = await getDocsWithCache(baseOptions())
+
+  // Verify that a second reset is a miss, so the query has no since-timestamp
+  // and only the fetched documents come back
+  expect(result.map((doc) => doc.id)).toEqual(['entry-2'])
+  expect(readEntries).toHaveBeenCalledTimes(2)
+  expect(state.querySince).toEqual([undefined])
+  expect(vi.getTimerCount()).toEqual(0)
+
+  clearEntriesFault()
+
+  // Verify that the miss still saved what it fetched
+  expect(await storedIds()).toEqual(['entry-1', 'entry-2'])
+})
+
+it('runs the warmup query when every cache read resets', async () => {
+  vi.useFakeTimers()
+  await seedSyncedDocument()
+
+  failEntriesWith(createResetError())
+  state.remote = [{ id: 'entry-2', data: { total: 250 } }]
+
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  const result = await getDocsWithCache({
+    ...baseOptions(),
+    warmupQuery: () => {
+      state.queriedVia.push('warmupQuery')
+
+      return Promise.resolve(query)
+    },
+  })
+
+  // Verify that a miss caused by resets warms up like an empty cache does
+  expect(result.map((doc) => doc.id)).toEqual(['entry-2'])
+  expect(state.queriedVia).toEqual(['warmupQuery'])
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
+it('resolves to nothing when offline and every cache read resets', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('navigator', { onLine: false })
+  await seedSyncedDocument()
+
+  failEntriesWith(createResetError())
+
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  const result = await getDocsWithCache(baseOptions())
+
+  // Verify that a miss caused by resets looks like an empty cache offline
+  expect(result).toEqual([])
+  expect(state.queriedVia).toEqual([])
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
+it('fetches once when the store is wiped on every open', async () => {
+  vi.useFakeTimers()
+  state.remote = [{ id: 'entry-1', data: { total: 250 } }]
+  wipeStoreOnEveryOpen()
+
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  const result = await getDocsWithCache(baseOptions())
+
+  // Verify that a store that can never be used costs nothing but the cache
+  expect(result.map((doc) => doc.id)).toEqual(['entry-1'])
+  expect(state.queriedVia).toEqual(['getQuery'])
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
+it('leaves the cache alone when opening the store resets', async () => {
+  vi.useFakeTimers()
+  await seedSyncedDocument()
+  state.remote = [
+    { id: 'entry-1', data: { cancelled: true } },
+    { id: 'entry-2', data: { cancelled: false } },
+  ]
+
+  vi.mocked(createStore).mockRejectedValueOnce(createResetError())
+
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  const result = await getDocsWithCache({
+    ...baseOptions(),
+    shouldRemove: (doc) => Boolean((doc as { cancelled?: boolean }).cancelled),
+  })
+
+  // Verify that with no token the call fetches everything and skips both the
+  // drop and the write
+  expect(result.map((doc) => doc.id)).toEqual(['entry-2'])
+  expect(state.querySince).toEqual([undefined])
+  expect(await storedIds()).toEqual(['entry-1'])
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
+it('leaves the store empty when it is wiped during an incremental fetch', async () => {
+  vi.useFakeTimers()
+  await seedSyncedDocument()
+  state.remote = [{ id: 'entry-2', data: { updated: new Timestamp(20, 0) } }]
+
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  const result = await getDocsWithCache(wipeDuringQueryOptions())
+
+  // Verify that the documents read before the wipe are merged with the new one
+  expect(result.map((doc) => doc.id)).toEqual(['entry-1', 'entry-2'])
+  expect(state.querySince.map((since) => since?.seconds)).toEqual([10])
+  expect(vi.getTimerCount()).toEqual(0)
+
+  // Verify that the new document alone was not saved, because its timestamp
+  // would hide entry-1 from every later incremental query
+  expect(await storedIds()).toEqual([])
+
+  state.remote = [
+    { id: 'entry-1', data: { updated: new Timestamp(10, 0) } },
+    { id: 'entry-2', data: { updated: new Timestamp(20, 0) } },
+  ]
+
+  const nextResult = await getDocsWithCache(baseOptions())
+
+  // Verify that the next call starts over with a full query and caches it
+  expect(nextResult.map((doc) => doc.id)).toEqual(['entry-1', 'entry-2'])
+  expect(state.querySince.map((since) => since?.seconds)).toEqual([
+    10,
+    undefined,
+  ])
+  expect(await storedIds()).toEqual(['entry-1', 'entry-2'])
+})
+
+it('ignores a reset while dropping cached documents', async () => {
+  vi.useFakeTimers()
+  await seedStore([
+    [
+      'entry-1',
+      { data: { updated: new Timestamp(10, 0) }, meta: { cachedAt: 1 } },
+    ],
+    ['entry-2', { data: { cancelled: true }, meta: { cachedAt: 1 } }],
+  ])
+  state.remote = [{ id: 'entry-3', data: { updated: new Timestamp(20, 0) } }]
+
+  vi.mocked(readEntries).mockImplementationOnce(async (storeToken) => {
+    // A once-implementation is dequeued before it runs, so this call reaches
+    // the shim's delegate instead of recursing into this wrapper.
+    const cachedEntries = await readEntries(storeToken)
+
+    await simulateStoreReset(storeToken)
+
+    return cachedEntries
+  })
+
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  const result = await getDocsWithCache({
+    ...baseOptions(),
+    shouldRemove: (doc) => Boolean((doc as { cancelled?: boolean }).cancelled),
+  })
+
+  // Verify that the documents already in memory are kept, and that the query
+  // still continues from their timestamp
+  expect(delMany).toHaveBeenCalledTimes(1)
+  expect(result.map((doc) => doc.id)).toEqual(['entry-1', 'entry-3'])
+  expect(state.querySince.map((since) => since?.seconds)).toEqual([10])
+  expect(vi.getTimerCount()).toEqual(0)
+
+  // Verify that the later write on the same dead token was ignored too
+  expect(await storedIds()).toEqual([])
+})
+
+it('ignores a reset while dropping fetched documents', async () => {
+  vi.useFakeTimers()
+  await seedSyncedDocument()
+  state.remote = [{ id: 'entry-2', data: { cancelled: true } }]
+
+  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+  const result = await getDocsWithCache({
+    ...wipeDuringQueryOptions(),
+    shouldRemove: (doc) => Boolean((doc as { cancelled?: boolean }).cancelled),
+  })
+
+  expect(delMany).toHaveBeenCalledTimes(1)
+  expect(result.map((doc) => doc.id)).toEqual(['entry-1'])
+  expect(state.queriedVia).toEqual(['getQuery'])
+  expect(vi.getTimerCount()).toEqual(0)
+})
+
+it('ignores a reset while caching fetched documents', async () => {
+  vi.useFakeTimers()
   state.remote = [{ id: 'entry-1', data: { total: 250 } }]
 
   const getDocsWithCache = createGetDocsWithCache(createDependencies())
 
-  const pending = getDocsWithCache(baseOptions())
+  const result = await getDocsWithCache(wipeDuringQueryOptions())
 
-  // The store recovers once the first attempt has backed off.
-  clearEntriesFault()
+  expect(result.map((doc) => doc.id)).toEqual(['entry-1'])
+  expect(state.queriedVia).toEqual(['getQuery'])
+  expect(vi.getTimerCount()).toEqual(0)
+  expect(await storedIds()).toEqual([])
+})
 
-  await vi.advanceTimersByTimeAsync(1000)
+it.each(['getQuery', 'warmupQuery'] as const)(
+  'propagates a reset raised by %s',
+  async (builder) => {
+    vi.useFakeTimers()
 
-  // Verify: a reset restarts the read from the top rather than failing, and
-  // the second attempt's documents are what the caller gets
-  await expect(pending).resolves.toMatchInlineSnapshot(`
-    [
-      {
-        "id": "entry-1",
-        "total": 250,
+    const resetError = createResetError()
+    let runs = 0
+
+    const getDocsWithCache = createGetDocsWithCache(createDependencies())
+
+    const failing = getDocsWithCache({
+      ...baseOptions(),
+      [builder]: () => {
+        runs += 1
+
+        return Promise.reject(resetError)
       },
-    ]
-  `)
-})
+    })
 
-it('gives up after three store resets', async () => {
-  vi.useFakeTimers()
+    // Verify that a reset of some other store the caller uses is the caller's
+    // to handle, so it arrives unwrapped after a single run
+    await expect(failing).rejects.toBe(resetError)
+    expect(runs).toEqual(1)
+    expect(vi.getTimerCount()).toEqual(0)
+  },
+)
 
-  stubStore()
-  failEntriesWith(new GetSetDelResetError('store reset', 'entries'))
+it.each(['cached', 'fetched'])(
+  'propagates a reset raised by shouldRemove on a %s document',
+  async (origin) => {
+    vi.useFakeTimers()
 
-  const getDocsWithCache = createGetDocsWithCache(createDependencies())
+    if (origin === 'cached') {
+      await seedSyncedDocument()
+    } else {
+      state.remote = [{ id: 'entry-1', data: { total: 250 } }]
+    }
 
-  const pending = getDocsWithCache(baseOptions())
-  const assertion = expect(pending).rejects.toThrowErrorMatchingInlineSnapshot(
-    `[Error: Failed to get and cache docs after 3 attempts]`,
-  )
+    const resetError = createResetError()
+    let runs = 0
 
-  await vi.advanceTimersByTimeAsync(1000 + 2000 + 4000)
+    const getDocsWithCache = createGetDocsWithCache(createDependencies())
 
-  // Verify: the loop is bounded — three attempts, then a plain error rather
-  // than retrying forever against a store that keeps resetting
-  await assertion
-})
+    const failing = getDocsWithCache({
+      ...baseOptions(),
+      shouldRemove: () => {
+        runs += 1
+
+        throw resetError
+      },
+    })
+
+    await expect(failing).rejects.toBe(resetError)
+    expect(runs).toEqual(1)
+    expect(vi.getTimerCount()).toEqual(0)
+  },
+)

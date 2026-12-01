@@ -41,8 +41,8 @@ export const createGetDocWithCache = (
     return readThroughCache<T>({
       isOnline: navigator.onLine || !!options.inEmulator,
 
-      // Rebuilt on every call rather than captured, so each attempt hands the
-      // closures below a token the current store matches.
+      // Reopened on every call rather than captured, so a reopen after a reset
+      // yields a token the current store matches.
       openStore: () =>
         createStore({
           name,
