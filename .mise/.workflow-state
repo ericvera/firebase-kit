@@ -3,7 +3,7 @@
   "started": "2026-12-01T20:13:23.808Z",
   "base": "main",
   "steps": {
-    "goals": null,
+    "goals": "done",
     "spec": "skipped",
     "critic": "skipped",
     "execute": null,
